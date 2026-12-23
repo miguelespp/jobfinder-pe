@@ -10,6 +10,7 @@ Aplicación local en Python para buscar y organizar ofertas laborales usando Str
 - Deduplica por URL.
 - Filtros por puesto, empresa, ubicación y tecnología.
 - Guarda estado de postulación.
+- Calcula y ordena ofertas por compatibilidad laboral de 0 a 100.
 - Límite de gasto por ejecución configurable (consulta `maxTotalChargeUsd` en la API de Apify).
 
 ## Requisitos
@@ -75,9 +76,19 @@ El importador entiende los campos devueltos por este Actor, incluidos `title`, `
 ## Consultar resultados
 Las ofertas se guardan en `jobradar.db` (SQLite), con una restricción única por URL. Al actualizar una oferta existente se actualizan los datos y la fecha de consulta, manteniendo su estado de seguimiento (`Nueva`, `Guardada`, `Postulé`, etc.). Usa los filtros y abre cada oferta desde su enlace.
 
+## Compatibilidad laboral
+Cada oferta recibe un score de 0 a 100: tecnologías 40 puntos, puesto 25, experiencia 20, ubicación/modalidad 10 y antigüedad 5. Cada tecnología del perfil cuenta una sola vez. Junior y Semi Senior reciben la puntuación máxima de experiencia; Senior recibe menos y Practicante una puntuación media. Una experiencia desconocida recibe un valor neutral. Lima y el trabajo remoto compatible con Perú puntúan bien; la falta de ubicación o modalidad tampoco descarta una oferta. La fecha ausente suma 3 de los 5 puntos de antigüedad. El salario no participa en el cálculo.
+
+Abre **Personalizar compatibilidad** en la barra lateral para editar puestos, tecnologías, país, ciudad y los cinco pesos. Deben sumar 100. El perfil se guarda en SQLite en este equipo y se aplica al importar ofertas y al volver a cargar el dashboard. **Restaurar perfil inicial** recupera los valores predeterminados. Codex también puede leer `AGENTS.md`, que explica cómo asistir con ajustes de perfil sin tocar las credenciales ni iniciar scraping.
+
+Las etiquetas son **Excelente** (85–100), **Buena** (70–84), **Moderada** (50–69) y **Baja** (0–49). El perfil predeterminado está en `matching.py` (`DEFAULT_PROFILE`) y se puede ampliar allí. En cada carga del dashboard se vuelve a calcular el score para que un cambio del perfil también actualice ofertas existentes. SQLite agrega las columnas de score de forma compatible si la base ya existe.
+
+El dashboard ordena por score e incluye filtros por puntuación mínima, tecnología, experiencia y disponibilidad de salario. Las ofertas sin salario siguen visibles en **Todos** o **No publicado**.
+
 ## Validar sin ejecutar scraping
 ```powershell
-python -m py_compile app.py
+python -m unittest discover -s tests -v
+python -m py_compile app.py matching.py tests\test_matching.py
 ```
 
 La aplicación no inicia el Actor al abrirse; el scraping requiere pulsar el botón correspondiente.

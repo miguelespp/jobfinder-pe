@@ -14,6 +14,7 @@ import pandas as pd
 import requests
 import streamlit as st
 from dotenv import load_dotenv
+from matching import DEFAULT_PROFILE, WEIGHT_KEYS, profile_from_dict, profile_to_dict, score_offer
 
 load_dotenv()
 DB_PATH = Path("jobradar.db")
@@ -62,11 +63,24 @@ def init_db() -> None:
             posted_at TEXT,
             technologies TEXT,
             role TEXT,
+            experience_level TEXT NOT NULL DEFAULT 'No indicado',
+            match_score INTEGER NOT NULL DEFAULT 0,
+            match_label TEXT NOT NULL DEFAULT 'Baja coincidencia',
             status TEXT NOT NULL DEFAULT 'Nueva',
             first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL
         )
         """)
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+        migrations = {
+            "experience_level": "TEXT NOT NULL DEFAULT 'No indicado'",
+            "match_score": "INTEGER NOT NULL DEFAULT 0",
+            "match_label": "TEXT NOT NULL DEFAULT 'Baja coincidencia'",
+        }
+        for name, definition in migrations.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
 
 
 def detect_technologies(text: str) -> list[str]:
@@ -80,6 +94,27 @@ def detect_technologies(text: str) -> list[str]:
         "Python": r"\bpython\b",
     }
     return [name for name, pattern in patterns.items() if re.search(pattern, haystack)]
+
+
+def load_matching_profile():
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='matching_profile'").fetchone()
+    if not row:
+        return DEFAULT_PROFILE
+    try:
+        return profile_from_dict(json.loads(row["value"]))
+    except (json.JSONDecodeError, TypeError):
+        return DEFAULT_PROFILE
+
+
+def save_matching_profile(profile) -> None:
+    value = json.dumps(profile_to_dict(profile), ensure_ascii=False)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO settings(key,value) VALUES('matching_profile',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (value,),
+        )
 
 
 def detect_role(text: str) -> str:
@@ -132,10 +167,11 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any] | None:
         "posted_at": str(item.get("postedAt") or item.get("publishedAt") or item.get("date") or ""),
         "technologies": detect_technologies(combined),
         "role": detect_role(combined),
+        "experience_level": item.get("experience") or item.get("experienceLevel") or item.get("seniority") or "",
     }
 
 
-def save_items(items: list[dict[str, Any]]) -> tuple[int, int]:
+def save_items(items: list[dict[str, Any]], profile=DEFAULT_PROFILE) -> tuple[int, int]:
     inserted = updated = 0
     now = datetime.now(timezone.utc).isoformat()
     with db() as conn:
@@ -145,14 +181,15 @@ def save_items(items: list[dict[str, Any]]) -> tuple[int, int]:
             job = normalize_item(raw)
             if not job:
                 continue
+            match = score_offer(job, profile)
             exists = conn.execute("SELECT id FROM jobs WHERE url = ?", (job["url"],)).fetchone()
             conn.execute("""
                 INSERT INTO jobs
                 (url,title,company,location,source,salary,remote_type,description,
-                 posted_at,technologies,role,status,first_seen,last_seen)
+                 posted_at,technologies,role,experience_level,match_score,match_label,status,first_seen,last_seen)
                 VALUES
-                (:url,:title,:company,:location,:source,:salary,:remote_type,:description,
-                 :posted_at,:technologies,:role,'Nueva',:now,:now)
+                (:url,:title,:company,:location,:source,:salary,:remote_type,:description,:posted_at,
+                 :technologies,:role,:experience_level,:match_score,:match_label,'Nueva',:now,:now)
                 ON CONFLICT(url) DO UPDATE SET
                   title=excluded.title,
                   company=COALESCE(excluded.company,jobs.company),
@@ -160,8 +197,20 @@ def save_items(items: list[dict[str, Any]]) -> tuple[int, int]:
                   salary=COALESCE(excluded.salary,jobs.salary),
                   remote_type=excluded.remote_type,
                   description=CASE WHEN excluded.description != '' THEN excluded.description ELSE jobs.description END,
+                  technologies=excluded.technologies,
+                  role=excluded.role,
+                  experience_level=excluded.experience_level,
+                  match_score=excluded.match_score,
+                  match_label=excluded.match_label,
                   last_seen=excluded.last_seen
-            """, {**job, "technologies": json.dumps(job["technologies"], ensure_ascii=False), "now": now})
+            """, {
+                **job,
+                "technologies": json.dumps(job["technologies"], ensure_ascii=False),
+                "match_score": match["match_score"],
+                "match_label": match["match_label"],
+                "experience_level": match["experience_level"],
+                "now": now,
+            })
             if exists:
                 updated += 1
             else:
@@ -221,11 +270,24 @@ def run_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge
     return run_id, result if isinstance(result, list) else []
 
 
-def load_jobs() -> pd.DataFrame:
+def load_jobs(profile=DEFAULT_PROFILE) -> pd.DataFrame:
     with db() as conn:
         frame = pd.read_sql_query("SELECT * FROM jobs ORDER BY COALESCE(posted_at, first_seen) DESC", conn)
     if not frame.empty:
         frame["technologies_list"] = frame["technologies"].apply(lambda x: json.loads(x or "[]"))
+        matches = [score_offer(row.to_dict(), profile) for _, row in frame.iterrows()]
+        frame["match_score"] = [match["match_score"] for match in matches]
+        frame["match_label"] = [match["match_label"] for match in matches]
+        frame["match_color"] = [match["match_color"] for match in matches]
+        frame["experience_level"] = [match["experience_level"] for match in matches]
+        with db() as conn:
+            conn.executemany(
+                "UPDATE jobs SET match_score=?, match_label=?, experience_level=? WHERE id=?",
+                [
+                    (match["match_score"], match["match_label"], match["experience_level"], int(row["id"]))
+                    for (_, row), match in zip(frame.iterrows(), matches)
+                ],
+            )
     return frame
 
 
@@ -240,6 +302,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+current_profile = load_matching_profile()
 with st.sidebar:
     st.title("🎯 JobRadar Perú")
     st.caption("Tu radar personal de empleos tech")
@@ -261,10 +324,67 @@ with st.sidebar:
     ]
     st.caption("Perú · Junior / Semi Senior · presencial, híbrido y remoto")
 
+    with st.expander("🎯 Personalizar compatibilidad"):
+        st.caption("Los cambios se guardan en SQLite y recalculan todas las ofertas.")
+        with st.form("matching-profile-form"):
+            technologies_text = st.text_area(
+                "Tecnologías (separadas por comas)",
+                value=", ".join(current_profile.technologies),
+                key="profile-technologies",
+            )
+            roles_text = st.text_area(
+                "Puestos (separados por comas)",
+                value=", ".join(current_profile.roles),
+                key="profile-roles",
+            )
+            profile_country = st.text_input("País preferido", value=current_profile.preferred_country)
+            profile_city = st.text_input("Ciudad preferida", value=current_profile.preferred_city)
+            weight_labels = {
+                "technologies": "Tecnologías",
+                "role": "Puesto",
+                "experience": "Experiencia",
+                "location_modality": "Ubicación y modalidad",
+                "recency": "Antigüedad",
+            }
+            weight_values = {}
+            for weight_key, initial in zip(WEIGHT_KEYS, current_profile.weights):
+                weight_values[weight_key] = st.number_input(
+                    f"Peso: {weight_labels[weight_key]}",
+                    min_value=0,
+                    max_value=100,
+                    value=initial,
+                    step=1,
+                    key=f"profile-weight-{weight_key}",
+                )
+            st.caption(f"Suma de pesos: {sum(weight_values.values())}/100")
+            save_profile_clicked = st.form_submit_button("Guardar perfil")
+        if save_profile_clicked:
+            technologies = [value.strip() for value in re.split(r"[,\n]", technologies_text) if value.strip()]
+            roles = [value.strip() for value in re.split(r"[,\n]", roles_text) if value.strip()]
+            if not technologies or not roles:
+                st.error("Indica al menos una tecnología y un puesto.")
+            elif sum(weight_values.values()) != 100:
+                st.error("Los pesos deben sumar exactamente 100.")
+            elif not profile_country.strip() or not profile_city.strip():
+                st.error("Indica el país y la ciudad preferidos.")
+            else:
+                updated_profile = profile_from_dict({
+                    "technologies": technologies,
+                    "roles": roles,
+                    "preferred_country": profile_country,
+                    "preferred_city": profile_city,
+                    "weights": weight_values,
+                })
+                save_matching_profile(updated_profile)
+                st.rerun()
+        if st.button("Restaurar perfil inicial", key="reset-matching-profile"):
+            save_matching_profile(DEFAULT_PROFILE)
+            st.rerun()
+
 st.title("Oportunidades para tu siguiente paso")
 st.caption("Computrabajo, Bumeran u otros portales mediante el Actor que configures.")
 
-all_jobs = load_jobs()
+all_jobs = load_jobs(current_profile)
 total = len(all_jobs)
 new_count = int((all_jobs["status"] == "Nueva").sum()) if total else 0
 saved_count = int((all_jobs["status"] == "Guardada").sum()) if total else 0
@@ -272,7 +392,7 @@ applied_count = int((all_jobs["status"] == "Postulé").sum()) if total else 0
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Ofertas guardadas", total)
-c2.metric("Nuevas", new_count)
+c2.metric("Ofertas nuevas", new_count)
 c3.metric("Guardadas", saved_count)
 c4.metric("Postulaciones", applied_count)
 
@@ -305,7 +425,7 @@ if run_clicked:
                 raise ValueError("El JSON de entrada debe ser un objeto.")
             with st.spinner("Ejecutando Actor en Apify…"):
                 run_id, results = run_actor(token, actor_id, actor_input, max_charge)
-            inserted, updated = save_items(results)
+            inserted, updated = save_items(results, current_profile)
             st.success(f"Run {run_id}: {len(results)} resultados recibidos; {inserted} nuevas ofertas y {updated} actualizadas.")
             st.rerun()
         except Exception as exc:
@@ -319,11 +439,16 @@ st.subheader("Explorar ofertas")
 if all_jobs.empty:
     st.info("Todavía no hay ofertas. Configura un Actor y ejecuta una búsqueda pequeña.")
 else:
-    f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+    f1, f2, f3, f4, f5 = st.columns([2, 1, 1, 1, 1])
     query = f1.text_input("Buscar", placeholder="Laravel, frontend, empresa…")
-    role_filter = f2.selectbox("Puesto", ["Todos", "Full Stack", "Backend", "Frontend", "Software Engineer", "Software"])
+    role_filter = f2.selectbox("Puesto", ["Todos", *current_profile.roles, "Software"])
     remote_filter = f3.selectbox("Modalidad", ["Todas", "Remoto", "Híbrido", "Presencial", "No indicada"])
-    status_filter = f4.selectbox("Estado", ["Todos", "Nueva", "Guardada", "Postulé", "Entrevista", "Descartada", "Oferta"])
+    experience_filter = f4.selectbox("Experiencia", ["Todos", "Junior", "Semi Senior", "Senior", "Practicante", "No indicado"])
+    status_filter = f5.selectbox("Estado", ["Todos", "Nueva", "Guardada", "Postulé", "Entrevista", "Descartada", "Oferta"])
+    g1, g2, g3 = st.columns([1, 2, 1])
+    minimum_score = g1.slider("Puntuación mínima", min_value=0, max_value=100, value=0, step=5)
+    technology_filter = g2.multiselect("Tecnologías", list(current_profile.technologies), help="Muestra ofertas con al menos una de las tecnologías seleccionadas.")
+    salary_filter = g3.selectbox("Salario", ["Todos", "Publicado", "No publicado"])
 
     view = all_jobs.copy()
     if query:
@@ -335,6 +460,17 @@ else:
         view = view[view["remote_type"].fillna("").str.contains(remote_filter, case=False, regex=False)]
     if status_filter != "Todos":
         view = view[view["status"] == status_filter]
+    if experience_filter != "Todos":
+        view = view[view["experience_level"] == experience_filter]
+    view = view[view["match_score"] >= minimum_score]
+    if technology_filter:
+        view = view[view["technologies_list"].apply(lambda values: bool(set(values) & set(technology_filter)))]
+    has_salary = view["salary"].fillna("").astype(str).str.strip().ne("")
+    if salary_filter == "Publicado":
+        view = view[has_salary]
+    elif salary_filter == "No publicado":
+        view = view[~has_salary]
+    view = view.sort_values("match_score", ascending=False, kind="stable")
 
     st.caption(f"{len(view)} ofertas coinciden con tus filtros.")
     for _, job in view.iterrows():
@@ -346,6 +482,11 @@ else:
             with top2:
                 st.markdown(f"**{job['role']}**")
                 st.caption(job["remote_type"] or "Modalidad no indicada")
+            st.progress(int(job["match_score"]), text=f"Compatibilidad: {int(job['match_score'])}/100")
+            st.markdown(
+                f"<span style='color:{job['match_color']};font-weight:700'>{job['match_label']}</span>",
+                unsafe_allow_html=True,
+            )
             st.write(f"**Salario:** {job['salary'] or 'No publicado'}")
             techs = json.loads(job["technologies"] or "[]")
             if techs:
