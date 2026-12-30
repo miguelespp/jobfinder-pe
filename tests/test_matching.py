@@ -1,7 +1,16 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from matching import DEFAULT_PROFILE, profile_from_dict, profile_to_dict, score_offer
+from matching import (
+    DEFAULT_PROFILE,
+    MatchingProfile,
+    detect_role,
+    detect_technologies,
+    infer_experience,
+    profile_from_dict,
+    profile_to_dict,
+    score_offer,
+)
 
 
 NOW = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
@@ -104,6 +113,38 @@ class JobMatchingScoreTests(unittest.TestCase):
             "weights": {"technologies": 40, "role": 25, "experience": 20, "location_modality": 10, "recency": 10},
         })
         self.assertEqual(profile, DEFAULT_PROFILE)
+
+    def test_custom_technologies_are_detected_as_whole_names(self):
+        wanted = ("Docker", "TypeScript", "Java", "C#", "C", ".NET", "Next.js")
+        self.assertEqual(
+            detect_technologies("Docker, TypeScript, C#, ASP.NET y NextJS", wanted),
+            ["Docker", "TypeScript", "C#", ".NET", "Next.js"],
+        )
+        self.assertEqual(detect_technologies("JavaScript y C++", wanted), [])
+
+    def test_technology_spellings_are_not_duplicated(self):
+        self.assertEqual(detect_technologies("VueJS y Node", ("Vue", "Node.js")), ["Vue", "Node.js"])
+
+    def test_ordinary_words_are_not_internships(self):
+        for text in ("Empresa internacional", "Aplicar buenas prácticas", "Cliente interno"):
+            with self.subTest(text=text):
+                self.assertEqual(infer_experience(offer(description=text)), "No indicado")
+
+    def test_real_internships_are_still_detected(self):
+        for values in (
+            {"title": "Practicante de sistemas"}, {"title": "Prácticas - Backend"},
+            {"title": "Software Intern"}, {"description": "Prácticas pre profesionales"},
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(infer_experience(offer(**values)), "Practicante")
+
+    def test_custom_roles_are_detected_and_scored(self):
+        profile = MatchingProfile(roles=("Data Engineer", "fullstack"))
+        self.assertEqual(detect_role("Data Engineer", "Apoyo al backend", profile.roles), "Data Engineer")
+        self.assertEqual(detect_role("Desarrollador Full Stack", "", profile.roles), "Full Stack")
+        for title in ("Backend Data Engineer", "Desarrollador Full Stack"):
+            with self.subTest(title=title):
+                self.assertEqual(score_offer(offer(title=title), profile, NOW)["score_breakdown"]["role"], 25)
 
 
 if __name__ == "__main__":

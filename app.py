@@ -14,7 +14,17 @@ import pandas as pd
 import requests
 import streamlit as st
 from dotenv import load_dotenv
-from matching import DEFAULT_PROFILE, WEIGHT_KEYS, profile_from_dict, profile_to_dict, score_offer
+from matching import (
+    DEFAULT_PROFILE,
+    WEIGHT_KEYS,
+    canonical_role,
+    detect_role,
+    detect_technologies,
+    is_false_internship,
+    profile_from_dict,
+    profile_to_dict,
+    score_offer,
+)
 
 load_dotenv()
 DB_PATH = Path("jobradar.db")
@@ -81,19 +91,32 @@ def init_db() -> None:
         for name, definition in migrations.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+        # One-time repair: the stored level is reused as a hint when scoring, so
+        # offers wrongly saved as Practicante would otherwise stay that way.
+        repair_key = "repair_false_internships"
+        if not conn.execute("SELECT 1 FROM settings WHERE key=?", (repair_key,)).fetchone():
+            rows = conn.execute(
+                "SELECT id, title, description FROM jobs WHERE experience_level='Practicante'"
+            ).fetchall()
+            conn.executemany(
+                "UPDATE jobs SET experience_level='No indicado' WHERE id=?",
+                [(row["id"],) for row in rows if is_false_internship(row["title"], row["description"] or "")],
+            )
+            conn.execute("INSERT INTO settings(key,value) VALUES(?,'done')", (repair_key,))
 
 
-def detect_technologies(text: str) -> list[str]:
-    haystack = text.lower()
-    patterns = {
-        "Laravel": r"\blaravel\b",
-        "PHP": r"\bphp\b",
-        "Vue.js": r"\bvue(?:\.js)?\b",
-        "React": r"\breact(?:\.js)?\b",
-        "Node.js": r"\bnode(?:\.js)?\b",
-        "Python": r"\bpython\b",
-    }
-    return [name for name, pattern in patterns.items() if re.search(pattern, haystack)]
+def load_pending_run() -> str | None:
+    with db() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='pending_run'").fetchone()
+    return row["value"] if row else None
+
+
+def save_pending_run(run_id: str | None) -> None:
+    """Remember a started run until its results are stored; None clears it."""
+    with db() as conn:
+        conn.execute("DELETE FROM settings WHERE key='pending_run'")
+        if run_id:
+            conn.execute("INSERT INTO settings(key,value) VALUES('pending_run',?)", (run_id,))
 
 
 def load_matching_profile():
@@ -117,20 +140,7 @@ def save_matching_profile(profile) -> None:
         )
 
 
-def detect_role(text: str) -> str:
-    t = text.lower()
-    if "full stack" in t or "fullstack" in t:
-        return "Full Stack"
-    if "backend" in t or "back-end" in t or "back end" in t:
-        return "Backend"
-    if "frontend" in t or "front-end" in t or "front end" in t:
-        return "Frontend"
-    if "software engineer" in t or "ingeniero de software" in t:
-        return "Software Engineer"
-    return "Software"
-
-
-def normalize_item(item: dict[str, Any]) -> dict[str, Any] | None:
+def normalize_item(item: dict[str, Any], profile=DEFAULT_PROFILE) -> dict[str, Any] | None:
     # Mapeo de campos comunes. Ajusta aquí si tu Actor usa otro esquema.
     title = str(item.get("title") or item.get("jobTitle") or item.get("position") or "").strip()
     url = str(item.get("url") or item.get("jobUrl") or item.get("link") or "").strip()
@@ -165,8 +175,8 @@ def normalize_item(item: dict[str, Any]) -> dict[str, Any] | None:
         "remote_type": str(remote or "No indicada"),
         "description": description[:12000],
         "posted_at": str(item.get("postedAt") or item.get("publishedAt") or item.get("date") or ""),
-        "technologies": detect_technologies(combined),
-        "role": detect_role(combined),
+        "technologies": detect_technologies(combined, profile.technologies),
+        "role": detect_role(title, description, profile.roles),
         "experience_level": item.get("experience") or item.get("experienceLevel") or item.get("seniority") or "",
     }
 
@@ -178,7 +188,7 @@ def save_items(items: list[dict[str, Any]], profile=DEFAULT_PROFILE) -> tuple[in
         for raw in items:
             if not isinstance(raw, dict):
                 continue
-            job = normalize_item(raw)
+            job = normalize_item(raw, profile)
             if not job:
                 continue
             match = score_offer(job, profile)
@@ -218,7 +228,11 @@ def save_items(items: list[dict[str, Any]], profile=DEFAULT_PROFILE) -> tuple[in
     return inserted, updated
 
 
-def run_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge: float) -> tuple[str, list[dict[str, Any]]]:
+class RunFinishedWithoutResults(RuntimeError):
+    """The run ended badly, so there is nothing left to recover."""
+
+
+def start_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge: float) -> str:
     encoded_actor = requests.utils.quote(actor_id, safe="~")
     response = requests.post(
         f"{API}/acts/{encoded_actor}/runs",
@@ -232,7 +246,11 @@ def run_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge
     run_id = payload.get("id")
     if not run_id:
         raise RuntimeError("Apify no devolvió el identificador de ejecución.")
+    return run_id
 
+
+def collect_run(token: str, run_id: str) -> list[dict[str, Any]]:
+    """Wait for an existing run and download its results. Never starts a new one."""
     progress = st.progress(0, text="Actor iniciado…")
     deadline = time.time() + 300
     while time.time() < deadline:
@@ -249,15 +267,15 @@ def run_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge
         progress.progress(min(90, int((300 - max(0, deadline - time.time())) / 300 * 90)), text=f"Ejecutando… {status}")
         time.sleep(5)
     else:
-        raise TimeoutError(f"La ejecución {run_id} sigue activa. Revisa Apify Console.")
+        raise TimeoutError(f"La ejecución {run_id} sigue activa. Usa Recuperar resultados en unos minutos.")
 
     progress.empty()
     if run.get("status") != "SUCCEEDED":
-        raise RuntimeError(f"El Actor terminó con estado: {run.get('status')}")
+        raise RunFinishedWithoutResults(f"El Actor terminó con estado: {run.get('status')}")
 
     dataset_id = run.get("defaultDatasetId")
     if not dataset_id:
-        return run_id, []
+        return []
 
     data_response = requests.get(
         f"{API}/datasets/{dataset_id}/items",
@@ -267,15 +285,24 @@ def run_actor(token: str, actor_id: str, actor_input: dict[str, Any], max_charge
     )
     data_response.raise_for_status()
     result = data_response.json()
-    return run_id, result if isinstance(result, list) else []
+    return result if isinstance(result, list) else []
 
 
 def load_jobs(profile=DEFAULT_PROFILE) -> pd.DataFrame:
     with db() as conn:
         frame = pd.read_sql_query("SELECT * FROM jobs ORDER BY COALESCE(posted_at, first_seen) DESC", conn)
     if not frame.empty:
-        frame["technologies_list"] = frame["technologies"].apply(lambda x: json.loads(x or "[]"))
-        matches = [score_offer(row.to_dict(), profile) for _, row in frame.iterrows()]
+        # Detect again on every load so profile changes also reach saved offers.
+        texts = list(zip(frame["title"], frame["description"].fillna("")))
+        frame["technologies_list"] = pd.Series(
+            [detect_technologies(f"{title} {text}", profile.technologies) for title, text in texts],
+            index=frame.index, dtype=object,
+        )
+        frame["role"] = [detect_role(title, text, profile.roles) for title, text in texts]
+        matches = [
+            score_offer({**row.to_dict(), "technologies": row["technologies_list"]}, profile)
+            for _, row in frame.iterrows()
+        ]
         frame["match_score"] = [match["match_score"] for match in matches]
         frame["match_label"] = [match["match_label"] for match in matches]
         frame["match_color"] = [match["match_color"] for match in matches]
@@ -409,30 +436,60 @@ with st.expander("⚙️ Configurar entrada del Actor", expanded=not bool(actor_
     input_text = st.text_area("JSON de entrada", value=json.dumps(default_input, ensure_ascii=False, indent=2), height=220)
     st.caption("Campos según el input publicado por el Actor. Confirma allí cualquier cambio futuro.")
 
+flash = st.session_state.pop("scrape_flash", None)
+if flash:
+    kind, message = flash
+    (st.success if kind == "success" else st.error)(message)
+
+pending_run = load_pending_run()
+recover_clicked = False
+if pending_run:
+    st.warning(
+        f"La ejecución {pending_run} quedó pendiente. Puedes recuperar sus resultados "
+        "sin iniciar otra ni gastar en un nuevo scraping."
+    )
+    p1, p2 = st.columns(2)
+    recover_clicked = p1.button("Recuperar resultados", type="primary", use_container_width=True)
+    if p2.button("Olvidar ejecución", use_container_width=True):
+        save_pending_run(None)
+        st.rerun()
+
 left, right = st.columns([1, 2])
 with left:
-    run_clicked = st.button("🚀 Ejecutar scraping", type="primary", use_container_width=True)
+    run_clicked = st.button(
+        "🚀 Ejecutar scraping", type="primary", use_container_width=True, disabled=bool(pending_run),
+    )
 with right:
     st.caption(f"Presupuesto máximo solicitado para esta ejecución: USD {max_charge:.2f}")
 
-if run_clicked:
+if run_clicked or recover_clicked:
     if not token or not actor_id:
         st.error("Introduce tu API token y el Actor ID.")
     else:
         try:
-            actor_input = json.loads(input_text)
-            if not isinstance(actor_input, dict):
-                raise ValueError("El JSON de entrada debe ser un objeto.")
-            with st.spinner("Ejecutando Actor en Apify…"):
-                run_id, results = run_actor(token, actor_id, actor_input, max_charge)
-            inserted, updated = save_items(results, current_profile)
-            st.success(f"Run {run_id}: {len(results)} resultados recibidos; {inserted} nuevas ofertas y {updated} actualizadas.")
-            st.rerun()
-        except Exception as exc:
-            if isinstance(exc, requests.RequestException):
-                st.error("Error de conexión con Apify. Revisa tu conexión, el token y el estado del Actor; el token no se mostrará.")
+            if recover_clicked:
+                run_id = pending_run
             else:
-                st.error(f"No se pudo completar el scraping: {exc}")
+                actor_input = json.loads(input_text)
+                if not isinstance(actor_input, dict):
+                    raise ValueError("El JSON de entrada debe ser un objeto.")
+                run_id = start_actor(token, actor_id, actor_input, max_charge)
+                save_pending_run(run_id)
+            with st.spinner("Esperando los resultados de Apify…"):
+                results = collect_run(token, run_id)
+            inserted, updated = save_items(results, current_profile)
+            save_pending_run(None)
+            flash = ("success", f"Run {run_id}: {len(results)} resultados recibidos; {inserted} nuevas ofertas y {updated} actualizadas.")
+        except Exception as exc:
+            if isinstance(exc, RunFinishedWithoutResults):
+                save_pending_run(None)
+            if isinstance(exc, requests.RequestException):
+                flash = ("error", "Error de conexión con Apify. Revisa tu conexión, el token y el estado del Actor; el token no se mostrará.")
+            else:
+                flash = ("error", f"No se pudo completar el scraping: {exc}")
+        # Shown after the reload, so the message is not lost.
+        st.session_state["scrape_flash"] = flash
+        st.rerun()
 
 st.divider()
 st.subheader("Explorar ofertas")
@@ -441,7 +498,7 @@ if all_jobs.empty:
 else:
     f1, f2, f3, f4, f5 = st.columns([2, 1, 1, 1, 1])
     query = f1.text_input("Buscar", placeholder="Laravel, frontend, empresa…")
-    role_filter = f2.selectbox("Puesto", ["Todos", *current_profile.roles, "Software"])
+    role_filter = f2.selectbox("Puesto", list(dict.fromkeys(["Todos", *map(canonical_role, current_profile.roles), "Software"])))
     remote_filter = f3.selectbox("Modalidad", ["Todas", "Remoto", "Híbrido", "Presencial", "No indicada"])
     experience_filter = f4.selectbox("Experiencia", ["Todos", "Junior", "Semi Senior", "Senior", "Practicante", "No indicado"])
     status_filter = f5.selectbox("Estado", ["Todos", "Nueva", "Guardada", "Postulé", "Entrevista", "Descartada", "Oferta"])
@@ -488,7 +545,7 @@ else:
                 unsafe_allow_html=True,
             )
             st.write(f"**Salario:** {job['salary'] or 'No publicado'}")
-            techs = json.loads(job["technologies"] or "[]")
+            techs = job["technologies_list"]
             if techs:
                 st.write(" · ".join(f"`{tech}`" for tech in techs))
             b1, b2 = st.columns([1, 2])

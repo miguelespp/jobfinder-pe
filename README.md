@@ -65,7 +65,7 @@ La aplicación usa el Actor `sones~computrabajo-bumeran-scraper-lowcost`. En **C
 }
 ```
 
-Puedes editar el JSON desde Streamlit. Los nombres corresponden al input publicado en [Apify Store](https://apify.com/sones/computrabajo-bumeran-scraper-lowcost/input-schema); confirma ese esquema si el Actor se actualiza. La búsqueda se ejecuta únicamente al pulsar **Ejecutar scraping**. La interfaz indica cuántas ofertas nuevas y actualizadas se guardaron.
+Puedes editar el JSON desde Streamlit. Los nombres corresponden al input publicado en [Apify Store](https://apify.com/sones/computrabajo-bumeran-scraper-lowcost/input-schema); confirma ese esquema si el Actor se actualiza. La búsqueda se ejecuta únicamente al pulsar **Ejecutar scraping**. La interfaz indica cuántas ofertas nuevas y actualizadas se guardaron. Si la espera supera 5 minutos o se corta la conexión, la ejecución queda pendiente y **Recuperar resultados** descarga sus ofertas sin iniciar otra.
 
 ## Presupuesto
 El límite inicial es USD 0.25 por ejecución y la interfaz no permite subirlo por encima de esa cantidad. `APIFY_MAX_CHARGE_USD` permite establecer un límite inferior (mínimo USD 0.05). Mantén pocas palabras clave e `includeDetails` en `false` para controlar el consumo. Apify aplica `maxTotalChargeUsd` a cada ejecución; revisa también Usage en Apify Console después de ejecutar.
@@ -77,7 +77,7 @@ El importador entiende los campos devueltos por este Actor, incluidos `title`, `
 Las ofertas se guardan en `jobradar.db` (SQLite), con una restricción única por URL. Al actualizar una oferta existente se actualizan los datos y la fecha de consulta, manteniendo su estado de seguimiento (`Nueva`, `Guardada`, `Postulé`, etc.). Usa los filtros y abre cada oferta desde su enlace.
 
 ## Compatibilidad laboral
-Cada oferta recibe un score de 0 a 100: tecnologías 40 puntos, puesto 25, experiencia 20, ubicación/modalidad 10 y antigüedad 5. Cada tecnología del perfil cuenta una sola vez. Junior y Semi Senior reciben la puntuación máxima de experiencia; Senior recibe menos y Practicante una puntuación media. Una experiencia desconocida recibe un valor neutral. Lima y el trabajo remoto compatible con Perú puntúan bien; la falta de ubicación o modalidad tampoco descarta una oferta. La fecha ausente suma 3 de los 5 puntos de antigüedad. El salario no participa en el cálculo.
+Cada oferta recibe un score de 0 a 100: tecnologías 40 puntos, puesto 25, experiencia 20, ubicación/modalidad 10 y antigüedad 5. Cada tecnología del perfil, incluidas las que agregues, se busca en el título y la descripción y cuenta una sola vez. Junior y Semi Senior reciben la puntuación máxima de experiencia; Senior recibe menos y Practicante una puntuación media. Una experiencia desconocida recibe un valor neutral. Lima y el trabajo remoto compatible con Perú puntúan bien; la falta de ubicación o modalidad tampoco descarta una oferta. La fecha ausente suma 3 de los 5 puntos de antigüedad. El salario no participa en el cálculo.
 
 Abre **Personalizar compatibilidad** en la barra lateral para editar puestos, tecnologías, país, ciudad y los cinco pesos. Deben sumar 100. El perfil se guarda en SQLite en este equipo y se aplica al importar ofertas y al volver a cargar el dashboard. **Restaurar perfil inicial** recupera los valores predeterminados. Codex también puede leer `AGENTS.md`, que explica cómo asistir con ajustes de perfil sin tocar las credenciales ni iniciar scraping.
 
@@ -88,7 +88,7 @@ El dashboard ordena por score e incluye filtros por puntuación mínima, tecnolo
 ## Validar sin ejecutar scraping
 ```powershell
 python -m unittest discover -s tests -v
-python -m py_compile app.py matching.py tests\test_matching.py
+python -m py_compile app.py matching.py tests\test_matching.py tests\test_app.py
 ```
 
 La aplicación no inicia el Actor al abrirse; el scraping requiere pulsar el botón correspondiente.

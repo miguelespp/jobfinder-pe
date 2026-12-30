@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from typing import Any
 
 
@@ -94,23 +95,104 @@ def _technology_set(value: Any) -> set[str]:
     return {str(item).strip().casefold() for item in values if str(item).strip()}
 
 
+# These names are commonly written with or without the "js" suffix.
+_OPTIONAL_JS_SUFFIX = {"vue", "react", "node"}
+
+_STANDARD_ROLES = (
+    ("Full Stack", re.compile(r"\bfull[\s-]?stack\b", re.IGNORECASE)),
+    ("Backend", re.compile(r"\bback[\s-]?end\b", re.IGNORECASE)),
+    ("Frontend", re.compile(r"\bfront[\s-]?end\b", re.IGNORECASE)),
+    ("Software Engineer", re.compile(r"\b(?:software engineer|ingenier[oa] de software)\b", re.IGNORECASE)),
+)
+
+
+@lru_cache(maxsize=512)
+def _technology_pattern(name: str) -> re.Pattern[str]:
+    name = name.strip().casefold()
+    base = re.sub(r"[.\s]?js$", "", name)
+    if base in _OPTIONAL_JS_SUFFIX:
+        body = rf"{re.escape(base)}(?:[.\s]?js)?"
+    elif base and base != name:
+        body = rf"{re.escape(base)}[.\s]?js"
+    else:
+        body = r"\s+".join(re.escape(part) for part in name.split())
+    # Whole names only: "Java" is not "JavaScript" and "C" is not "C++" or "C#".
+    start = r"(?<!\w)" if re.match(r"\w", name) else ""
+    return re.compile(rf"{start}{body}(?![\w+#])", re.IGNORECASE)
+
+
+def detect_technologies(text: str, technologies: tuple[str, ...] = ()) -> list[str]:
+    """Find the profile technologies, plus the default ones, mentioned in a text."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for name in (*technologies, *DEFAULT_PROFILE.technologies):
+        pattern = _technology_pattern(name)
+        if pattern.pattern not in seen and pattern.search(text):
+            found.append(name)
+        seen.add(pattern.pattern)
+    return found
+
+
+def canonical_role(role: str) -> str:
+    """Map spellings such as "fullstack" to their standard name."""
+    role = role.strip()
+    for name, pattern in _STANDARD_ROLES:
+        if pattern.fullmatch(role):
+            return name
+    return role
+
+
+def _mentions_role(text: str, role: str) -> bool:
+    words = r"\s+".join(re.escape(part) for part in role.split())
+    # Accept gender and plural endings: desarrollador, desarrolladora, developers.
+    return re.search(rf"(?<!\w){words}(?:a|s|as|es)?(?!\w)", text, re.IGNORECASE) is not None
+
+
+def detect_role(title: str, description: str = "", roles: tuple[str, ...] = ()) -> str:
+    """Classify an offer, preferring the person's own roles found in the title."""
+    standard = {name for name, _ in _STANDARD_ROLES}
+    custom = [role for role in roles if canonical_role(role) not in standard]
+    text = f"{title} {description}"
+    for role in custom:
+        if _mentions_role(title, role):
+            return role
+    for name, pattern in _STANDARD_ROLES:
+        if pattern.search(text):
+            return name
+    for role in custom:
+        if _mentions_role(text, role):
+            return role
+    return "Software"
+
+
 def _role_category(job: dict[str, Any], profile_roles: tuple[str, ...]) -> str | None:
-    text = " ".join((_text(job.get("title")), _text(job.get("role")))).casefold()
-    if re.search(r"\bfull[\s-]?stack\b", text):
-        return "full stack"
-    if re.search(r"\b(back[\s-]?end|backend)\b", text):
-        return "backend"
-    if re.search(r"\b(front[\s-]?end|frontend)\b", text):
-        return "frontend"
-    if re.search(r"\b(software engineer|ingenier[oa] de software)\b", text):
-        return "software engineer"
+    text = " ".join((_text(job.get("title")), _text(job.get("role"))))
+    # The person's own roles win over the standard categories.
     for role in profile_roles:
-        if role.casefold() in text:
-            return role.casefold()
-    # Keep a modest score for software development titles outside the four targets.
-    if re.search(r"\b(developer|desarrollador|programador|software)\b", text):
+        if _mentions_role(text, role):
+            return canonical_role(role).casefold()
+    for name, pattern in _STANDARD_ROLES:
+        if pattern.search(text):
+            return name.casefold()
+    # Keep a modest score for software development titles outside the target roles.
+    if re.search(r"\b(developer|desarrollador|programador|software)\b", text, re.IGNORECASE):
         return "related software"
     return None
+
+
+def _is_internship(heading: str, description: str) -> bool:
+    if re.search(r"\b(practicantes?|interns?|internships?|trainees?)\b", f"{heading} {description}", re.IGNORECASE):
+        return True
+    # "Prácticas" alone is only reliable in the title: descriptions say "buenas prácticas".
+    if re.search(r"(?<!buenas )(?<!mejores )\bpr[áa]cticas\b", heading, re.IGNORECASE):
+        return True
+    return re.search(r"\bpr[áa]cticas\s+(pre[\s-]?)?profesionales\b", description, re.IGNORECASE) is not None
+
+
+def is_false_internship(title: str, description: str) -> bool:
+    """Detect offers that earlier versions labelled Practicante by mistake."""
+    old_match = re.search(r"practicante|intern(ship)?|trainee|prácticas", f"{title} {description}".casefold())
+    return old_match is not None and not _is_internship(title, description)
 
 
 def infer_experience(job: dict[str, Any]) -> str:
@@ -125,7 +207,7 @@ def infer_experience(job: dict[str, Any]) -> str:
         return "Senior"
     if re.search(r"junior|\bjr\.?\b|entry[\s-]?level|principiante", text):
         return "Junior"
-    if re.search(r"practicante|intern(ship)?|trainee|prácticas", text):
+    if _is_internship(f"{explicit} {_text(job.get('title'))}", _text(job.get("description"))):
         return "Practicante"
     return "No indicado"
 
@@ -219,7 +301,7 @@ def score_offer(
     technology_points = round(technology_weight * len(matched) / max(1, len(profile_technologies)))
 
     category = _role_category(job, profile.roles)
-    target_roles = {role.casefold() for role in profile.roles}
+    target_roles = {canonical_role(role).casefold() for role in profile.roles}
     role_points = role_weight if category and category in target_roles else round(role_weight * 0.32) if category == "related software" else 0
 
     experience = infer_experience(job)
